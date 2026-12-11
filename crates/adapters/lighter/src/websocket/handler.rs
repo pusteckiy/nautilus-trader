@@ -1881,8 +1881,13 @@ impl FeedHandler {
 
         let mut ticks = Vec::with_capacity(trades.len() + liquidation_trades.len());
         for trade in trades.iter().chain(liquidation_trades.iter()) {
+            use crate::common::enums::LighterTradeType;
+            if !matches!(trade.trade_type, LighterTradeType::Trade | LighterTradeType::Liquidation) {
+                continue;
+            }
             match parse_ws_trade_tick(trade, instrument.value(), ts_init) {
-                Ok(tick) => ticks.push(tick),
+                Ok(tick) if tick.price.as_f64() > 0. && tick.size.as_f64() > 0. => ticks.push(tick),
+                Ok(_) => (),
                 Err(e) => log::error!("Error parsing Lighter trade tick: {e}"),
             }
         }

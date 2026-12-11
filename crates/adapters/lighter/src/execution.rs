@@ -25,6 +25,8 @@
 //! private account-stream subscriptions on
 //! [`crate::websocket::client::LighterWebSocketClient`].
 
+mod dispatch_tape;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -296,6 +298,10 @@ impl LighterExecutionClient {
         core: ExecutionClientCore,
         config: LighterExecutionClientConfig,
     ) -> anyhow::Result<Self> {
+        if let Err(error) = dispatch_tape::initialize() {
+            log::warn!("Lighter dispatch telemetry unavailable: {error}");
+        }
+
         validate_market_order_slippage_bps(config.market_order_slippage_bps)?;
         validate_scheduled_cancel_timeout(config.scheduled_cancel_timeout_secs)?;
         validate_execution_venue(config.venue)?;
@@ -952,16 +958,24 @@ impl LighterExecutionClient {
     }
 
     fn integrator_account_index(&self) -> Option<u64> {
+        if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+            return None;
+        }
         deployment::integrator_account_index(self.config.deployment, self.config.environment)
+    }
+
+    fn referral_code(&self) -> Option<&'static str> {
+        if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+            return None;
+        }
+        deployment::referral_code(self.config.deployment, self.config.environment)
     }
 
     async fn apply_referral_attribution(
         &self,
         detail: &LighterAccountDetail,
     ) -> anyhow::Result<()> {
-        let Some(referral_code) =
-            deployment::referral_code(self.config.deployment, self.config.environment)
-        else {
+        let Some(referral_code) = self.referral_code() else {
             return Ok(());
         };
 
@@ -2417,6 +2431,7 @@ impl LighterExecutionClient {
             }
         };
         let PreparedModifyOrder {
+            signing_timing,
             command_id,
             client_order_id,
             strategy_id,
@@ -2439,8 +2454,16 @@ impl LighterExecutionClient {
         let tx_rate_limiter = self.tx_rate_limiter.clone();
 
         self.spawn_task("modify_order", async move {
+            let tx_type = LighterTxType::ModifyOrder as u8;
+            let timing_key = dispatch_tape::TxKey::new(tx_type, connection_epoch, nonce, &tx_hash);
+            let mut dispatch_timing = dispatch_tape::Dispatch {
+                polled_ns: dispatch_tape::now_ns(),
+                ..Default::default()
+            };
             send_reservation.wait_for_turn().await;
+            dispatch_timing.nonce_ready_ns = dispatch_tape::now_ns();
             await_tx_quota(&tx_rate_limiter).await;
+            dispatch_timing.quota_ready_ns = dispatch_tape::now_ns();
 
             let pending = PendingSendTx {
                 batch_id: None,
@@ -2462,10 +2485,12 @@ impl LighterExecutionClient {
             dispatch.enqueue_pending_sendtx(pending.clone());
             spawn_order_probe(&pending, probe_context, false);
 
-            if let Err(e) = ws_client
-                .send_tx_on_connection(LighterTxType::ModifyOrder as u8, tx_info, connection_epoch)
-                .await
-            {
+            dispatch_timing.ws_call_ns = dispatch_tape::now_ns();
+            let result = ws_client.send_tx_on_connection(tx_type, tx_info, connection_epoch).await;
+            dispatch_timing.ws_return_ns = dispatch_tape::now_ns();
+            dispatch_timing.record(timing_key, signing_timing, result.is_ok());
+
+            if let Err(e) = result {
                 let failure = classify_lighter_ws_command_failure("modify_order", &e);
                 let reason = command_failure_reason(&failure);
                 if matches!(&failure, CommandFailure::Ambiguous(_)) {
@@ -3266,6 +3291,7 @@ impl Drop for TxSendReservation {
 }
 
 struct PreparedCreateOrder {
+    signing_timing: dispatch_tape::Signing,
     order: OrderAny,
     client_order_index: i64,
     tx_info: Box<serde_json::value::RawValue>,
@@ -3310,6 +3336,7 @@ struct CreateGroupPlan {
 }
 
 struct PreparedCancelOrder {
+    signing_timing: dispatch_tape::Signing,
     command_id: Option<UUID4>,
     client_order_id: ClientOrderId,
     strategy_id: StrategyId,
@@ -3763,6 +3790,7 @@ impl FanoutDispatchContext {
     }
 
     fn sign_create_order(&self, plan: &CreateOrderPlan) -> anyhow::Result<PreparedCreateOrder> {
+        let started_ns = dispatch_tape::now_ns();
         let k = fresh_k()?;
         let cloid = plan.order.client_order_id();
         let client_order_index = self.dispatch.register_create_identity(&plan.order)?;
@@ -3811,10 +3839,15 @@ impl FanoutDispatchContext {
             api_key_index,
             tx_hash: signed.tx_hash_hex(),
             send_reservation,
+            signing_timing: dispatch_tape::Signing {
+                started_ns,
+                prepared_ns: dispatch_tape::now_ns(),
+            },
         })
     }
 
     fn sign_create_group(&self, plan: &CreateGroupPlan) -> anyhow::Result<PreparedBatchTx> {
+        let started_ns = dispatch_tape::now_ns();
         let k = fresh_k()?;
         let reserved = self.build_tx_context()?;
         let mut guards = Vec::with_capacity(plan.orders.len());
@@ -3875,11 +3908,16 @@ impl FanoutDispatchContext {
                 tx_hash: signed.tx_hash_hex(),
             },
             send_reservation: reserved.send_reservation,
+            signing_timing: dispatch_tape::Signing {
+                started_ns,
+                prepared_ns: dispatch_tape::now_ns(),
+            },
         })
     }
 
     async fn send_create_order(&self, prepared: PreparedCreateOrder) {
         let PreparedCreateOrder {
+            signing_timing,
             order,
             client_order_index,
             tx_info,
@@ -3890,11 +3928,19 @@ impl FanoutDispatchContext {
         } = prepared;
         let connection_epoch = send_reservation.connection_epoch;
         let client_order_id = order.client_order_id();
+        let tx_type = LighterTxType::CreateOrder as u8;
+        let timing_key = dispatch_tape::TxKey::new(tx_type, connection_epoch, nonce, &tx_hash);
+        let mut dispatch_timing = dispatch_tape::Dispatch {
+            polled_ns: dispatch_tape::now_ns(),
+            ..Default::default()
+        };
 
         self.emitter.emit_order_submitted(&order);
         log::debug!("Lighter submit_order: queueing CreateOrder tx for {client_order_id}");
         send_reservation.wait_for_turn().await;
+        dispatch_timing.nonce_ready_ns = dispatch_tape::now_ns();
         await_tx_quota(&self.tx_rate_limiter).await;
+        dispatch_timing.quota_ready_ns = dispatch_tape::now_ns();
         self.dispatch.enqueue_pending_sendtx(PendingSendTx {
             batch_id: None,
             connection_epoch,
@@ -3909,11 +3955,15 @@ impl FanoutDispatchContext {
             tx_hash,
         });
 
-        if let Err(e) = self
+        dispatch_timing.ws_call_ns = dispatch_tape::now_ns();
+        let result = self
             .ws_client
-            .send_tx_on_connection(LighterTxType::CreateOrder as u8, tx_info, connection_epoch)
-            .await
-        {
+            .send_tx_on_connection(tx_type, tx_info, connection_epoch)
+            .await;
+        dispatch_timing.ws_return_ns = dispatch_tape::now_ns();
+        dispatch_timing.record(timing_key, signing_timing, result.is_ok());
+
+        if let Err(e) = result {
             let failure = classify_lighter_ws_command_failure("submit_order", &e);
             let reason = command_failure_reason(&failure);
             if matches!(&failure, CommandFailure::Ambiguous(_)) {
@@ -3945,6 +3995,7 @@ impl FanoutDispatchContext {
         reserved: ReservedTxContext,
         k: Scalar,
     ) -> anyhow::Result<PreparedModifyOrder> {
+        let started_ns = dispatch_tape::now_ns();
         let ReservedTxContext {
             context,
             send_reservation,
@@ -3997,10 +4048,15 @@ impl FanoutDispatchContext {
             api_key_index: captured_api_key_index,
             tx_hash: signed.tx_hash_hex(),
             send_reservation,
+            signing_timing: dispatch_tape::Signing {
+                started_ns,
+                prepared_ns: dispatch_tape::now_ns(),
+            },
         })
     }
 
     fn sign_cancel_order(&self, plan: &CancelOrderPlan) -> anyhow::Result<PreparedCancelOrder> {
+        let started_ns = dispatch_tape::now_ns();
         let k = fresh_k()?;
         let ReservedTxContext {
             context,
@@ -4038,6 +4094,10 @@ impl FanoutDispatchContext {
             api_key_index,
             tx_hash: signed.tx_hash_hex(),
             send_reservation,
+            signing_timing: dispatch_tape::Signing {
+                started_ns,
+                prepared_ns: dispatch_tape::now_ns(),
+            },
         })
     }
 
@@ -4047,17 +4107,25 @@ impl FanoutDispatchContext {
         emit_cancel_rejected: bool,
     ) {
         let connection_epoch = prepared.send_reservation.connection_epoch;
+        let tx_type = LighterTxType::CancelOrder as u8;
+        let timing_key =
+            dispatch_tape::TxKey::new(tx_type, connection_epoch, prepared.nonce, &prepared.tx_hash);
+        let mut dispatch_timing = dispatch_tape::Dispatch {
+            polled_ns: dispatch_tape::now_ns(),
+            ..Default::default()
+        };
         prepared.send_reservation.wait_for_turn().await;
+        dispatch_timing.nonce_ready_ns = dispatch_tape::now_ns();
         await_tx_quota(&self.tx_rate_limiter).await;
+        dispatch_timing.quota_ready_ns = dispatch_tape::now_ns();
         self.enqueue_cancel_order(&prepared, emit_cancel_rejected);
+        dispatch_timing.ws_call_ns = dispatch_tape::now_ns();
         let result = self
             .ws_client
-            .send_tx_on_connection(
-                LighterTxType::CancelOrder as u8,
-                prepared.tx_info.clone(),
-                connection_epoch,
-            )
+            .send_tx_on_connection(tx_type, prepared.tx_info.clone(), connection_epoch)
             .await;
+        dispatch_timing.ws_return_ns = dispatch_tape::now_ns();
+        dispatch_timing.record(timing_key, prepared.signing_timing, result.is_ok());
 
         match result {
             Ok(()) => {
@@ -4117,8 +4185,14 @@ impl FanoutDispatchContext {
     async fn send_batch_group(&self, mut group: Vec<PreparedBatchTx>) -> String {
         let connection_epoch = group[0].send_reservation.connection_epoch;
         let id = format!("{TX_BATCH_ID_PREFIX}{}", group[0].pending.tx_hash);
+        let mut dispatch_timing = dispatch_tape::Dispatch {
+            polled_ns: dispatch_tape::now_ns(),
+            ..Default::default()
+        };
         group[0].send_reservation.wait_for_turn().await;
+        dispatch_timing.nonce_ready_ns = dispatch_tape::now_ns();
         await_tx_quota(&self.tx_rate_limiter).await;
+        dispatch_timing.quota_ready_ns = dispatch_tape::now_ns();
 
         let data = crate::websocket::messages::LighterWsSendTxBatch {
             id: id.clone(),
@@ -4144,10 +4218,21 @@ impl FanoutDispatchContext {
             self.enqueue_batch_tx(prepared);
         }
 
+        dispatch_timing.ws_call_ns = dispatch_tape::now_ns();
         let result = self
             .ws_client
             .send_tx_batch_on_connection(data, connection_epoch)
             .await;
+        dispatch_timing.ws_return_ns = dispatch_tape::now_ns();
+        for prepared in &group {
+            let timing_key = dispatch_tape::TxKey::new(
+                prepared.tx_type,
+                connection_epoch,
+                prepared.pending.nonce,
+                &prepared.pending.tx_hash,
+            );
+            dispatch_timing.record(timing_key, prepared.signing_timing, result.is_ok());
+        }
 
         match result {
             Ok(()) => {
@@ -4330,6 +4415,7 @@ enum TxPreparationError {
 }
 
 struct PreparedModifyOrder {
+    signing_timing: dispatch_tape::Signing,
     command_id: UUID4,
     client_order_id: ClientOrderId,
     strategy_id: StrategyId,
@@ -4363,6 +4449,7 @@ enum BatchOrderPlan {
 }
 
 struct PreparedBatchTx {
+    signing_timing: dispatch_tape::Signing,
     tx_type: u8,
     tx_info: Box<serde_json::value::RawValue>,
     pending: PendingSendTx,
@@ -4372,6 +4459,7 @@ struct PreparedBatchTx {
 impl From<PreparedCreateOrder> for PreparedBatchTx {
     fn from(prepared: PreparedCreateOrder) -> Self {
         Self {
+            signing_timing: prepared.signing_timing,
             tx_type: LighterTxType::CreateOrder as u8,
             tx_info: prepared.tx_info,
             pending: PendingSendTx {
@@ -4395,6 +4483,7 @@ impl From<PreparedCreateOrder> for PreparedBatchTx {
 impl From<PreparedModifyOrder> for PreparedBatchTx {
     fn from(prepared: PreparedModifyOrder) -> Self {
         Self {
+            signing_timing: prepared.signing_timing,
             tx_type: LighterTxType::ModifyOrder as u8,
             tx_info: prepared.tx_info,
             pending: PendingSendTx {
@@ -4421,6 +4510,7 @@ impl From<PreparedModifyOrder> for PreparedBatchTx {
 impl From<(PreparedCancelOrder, bool)> for PreparedBatchTx {
     fn from((prepared, emit_cancel_rejected): (PreparedCancelOrder, bool)) -> Self {
         Self {
+            signing_timing: prepared.signing_timing,
             tx_type: LighterTxType::CancelOrder as u8,
             tx_info: prepared.tx_info,
             pending: PendingSendTx {
@@ -20091,7 +20181,17 @@ mod tests {
         config.venue = Some(*LIGHTER_VENUE);
         let (client, _cache, _rx) = create_execution_client_with_config(config);
 
+        let expected = if crate::ACCOUNT_ATTRIBUTION_ENABLED { expected } else { None };
+        let expected = if crate::ACCOUNT_ATTRIBUTION_ENABLED { expected } else { None };
         assert_eq!(client.integrator_account_index(), expected);
+        if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+            assert_eq!(client.referral_code(), None);
+        }
+        if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+            assert_eq!(client.referral_code(), None);
+            let attributes = client.resolve_create_attributes(None).unwrap();
+            assert_eq!(attributes, L2TxAttributes::default());
+        }
     }
 
     #[rstest]

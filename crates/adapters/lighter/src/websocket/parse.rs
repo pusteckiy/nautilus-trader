@@ -263,7 +263,11 @@ pub fn parse_ws_quote_tick(
     let ask_price = price_from_decimal(ticker.a.price, instrument.price_precision())?;
     let bid_size = quantity_from_decimal(ticker.b.size, instrument.size_precision())?;
     let ask_size = quantity_from_decimal(ticker.a.size, instrument.size_precision())?;
-    let ts_event = parse_millis_to_nanos(timestamp_ms)?;
+    let ts_event = if cfg!(feature = "native-ticker-time") && ticker.last_updated_at > 0 {
+        UnixNanos::from(ticker.last_updated_at.checked_mul(1_000).context("ticker timestamp overflow")?)
+    } else {
+        parse_millis_to_nanos(timestamp_ms)?
+    };
 
     QuoteTick::new_checked(
         instrument.id(),
