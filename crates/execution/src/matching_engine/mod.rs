@@ -138,6 +138,7 @@ pub struct OrderMatchingEngine {
     orders: MatchingOrders,
     ids_generator: IdsGenerator,
     last_trade_size: Option<Quantity>,
+    public_trade_side: AggressorSide,
     l1_trade_size: Option<QuantityRaw>,
     trade_consumption: QuantityRaw,
     bid_consumption: IndexMap<PriceRaw, (QuantityRaw, QuantityRaw)>,
@@ -240,6 +241,7 @@ impl OrderMatchingEngine {
             orders: MatchingOrders::default(),
             ids_generator,
             last_trade_size: None,
+            public_trade_side: AggressorSide::NoAggressor,
             l1_trade_size: None,
             trade_consumption: 0,
             bid_consumption: IndexMap::new(),
@@ -2602,8 +2604,11 @@ impl OrderMatchingEngine {
         let aggressor_side = trade.aggressor_side;
         let (original_bid, original_ask) = self.update_trade_prices(trade);
         self.start_trade_iteration(trade.size);
+        self.public_trade_side = aggressor_side;
 
-        if self.config.liquidity_consumption && self.book_type != BookType::L1_MBP {
+        if self.config.liquidity_consumption && self.book_type != BookType::L1_MBP
+            && !self.config.passive_trade_only
+        {
             self.seed_trade_consumption(
                 trade.price.raw(),
                 trade.size.raw(),
@@ -2789,6 +2794,7 @@ impl OrderMatchingEngine {
     }
 
     fn finish_trade_iteration(&mut self) {
+        self.public_trade_side = AggressorSide::NoAggressor;
         self.last_trade_size = None;
 
         // L1 limit settlement shares this trade's budget until fresh market data replaces it
@@ -5041,6 +5047,9 @@ impl OrderMatchingEngine {
     }
 
     fn process_trade_queue(&mut self, aggressor_side: AggressorSide) {
+        if self.config.passive_trade_only && aggressor_side == AggressorSide::NoAggressor {
+            return;
+        }
         let (Some(size), Some(price)) = (self.last_trade_size, self.core.last) else {
             return;
         };
@@ -5701,6 +5710,17 @@ impl OrderMatchingEngine {
         self.fill_limit_order_with_snapshot(order);
     }
 
+    fn eligible_public_trade(&self, side: OrderSide, limit: Price) -> Option<Quantity> {
+        let size = self.last_trade_size?;
+        let price = self.core.last?;
+        let eligible = match (side, self.public_trade_side) {
+            (OrderSide::Buy, AggressorSide::Sell) => price <= limit,
+            (OrderSide::Sell, AggressorSide::Buy) => price >= limit,
+            _ => false,
+        };
+        eligible.then_some(size)
+    }
+
     fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny) {
         if !self.prepare_order_fill(&mut order) {
             return;
@@ -5717,6 +5737,11 @@ impl OrderMatchingEngine {
         }
 
         let order_price = order.price().expect("Limit order must have a price");
+        let public_trade_fill = self.config.passive_trade_only
+            && order.liquidity_side() == Some(LiquiditySide::Maker);
+        if public_trade_fill && self.eligible_public_trade(order.order_side(), order_price).is_none() {
+            return;
+        }
 
         let cached_filled_qty = self
             .orders
@@ -5771,7 +5796,7 @@ impl OrderMatchingEngine {
             }
         }
 
-        let queue_allowed_raw = if self.config.queue_position {
+        let queue_allowed_raw = if self.config.queue_position || public_trade_fill {
             match self.determine_trade_fill_qty(&order) {
                 None | Some(0) => {
                     if matches!(order.time_in_force(), TimeInForce::Fok | TimeInForce::Ioc) {
@@ -5817,11 +5842,15 @@ impl OrderMatchingEngine {
         let mut journal = self.fok_consumption_journal(&order);
         let tc_before = self.trade_consumption;
 
-        let mut fills = match self.determine_limit_fill_model_price_and_volume(
-            &order,
-            leaves_qty,
-            journal.as_mut(),
-        ) {
+        let fills_result = if public_trade_fill {
+            let size = self.last_trade_size.expect("eligible public trade");
+            let amount = leaves_qty.raw().min(size.raw().saturating_sub(self.trade_consumption));
+            let quantity = Quantity::from_raw(amount, self.instrument.size_precision());
+            Ok(if quantity.is_zero() { Vec::new() } else { vec![(order_price, quantity)] })
+        } else {
+            self.determine_limit_fill_model_price_and_volume(&order, leaves_qty, journal.as_mut())
+        };
+        let mut fills = match fills_result {
             Ok(fills) => fills,
             Err(e) => {
                 log::error!(

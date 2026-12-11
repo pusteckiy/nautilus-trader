@@ -24,7 +24,10 @@ use nautilus_common::{
     factories::{ClientConfig, SimulatedExecutionClientFactory},
     live::clock::LiveClock,
 };
-use nautilus_execution::{client::core::ExecutionClientCore, models::fee::FeeModelHandle};
+use nautilus_execution::{
+    client::core::ExecutionClientCore,
+    models::{fee::FeeModelHandle, latency::LatencyModelHandle},
+};
 use nautilus_model::identifiers::{ClientId, TraderId};
 
 use crate::{config::SandboxExecutionClientConfig, execution::SandboxExecutionClient};
@@ -69,6 +72,19 @@ impl SandboxExecutionClientFactory {
     ) -> impl SimulatedExecutionClientFactory + Clone {
         ConfiguredSandboxExecutionClientFactory {
             fee_model_factory: Some(factory),
+            public_trade_latency: None,
+        }
+    }
+
+    /// Configures modeled command latency and requires public trades for passive fills.
+    #[must_use]
+    pub fn with_public_trade_matching(
+        self,
+        latency: LatencyModelHandle,
+    ) -> impl SimulatedExecutionClientFactory + Clone {
+        ConfiguredSandboxExecutionClientFactory {
+            fee_model_factory: None,
+            public_trade_latency: Some(latency),
         }
     }
 }
@@ -83,6 +99,7 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         ConfiguredSandboxExecutionClientFactory {
             fee_model_factory: None,
+            public_trade_latency: None,
         }
         .create(trader_id, name, config, cache)
     }
@@ -99,6 +116,7 @@ impl SimulatedExecutionClientFactory for SandboxExecutionClientFactory {
 #[derive(Clone, Debug)]
 struct ConfiguredSandboxExecutionClientFactory {
     fee_model_factory: Option<fn() -> FeeModelHandle>,
+    public_trade_latency: Option<LatencyModelHandle>,
 }
 
 impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory {
@@ -143,6 +161,9 @@ impl SimulatedExecutionClientFactory for ConfiguredSandboxExecutionClientFactory
             )?,
             None => SandboxExecutionClient::new(core, sandbox_config, clock, cache)?,
         };
+        if let Some(latency) = &self.public_trade_latency {
+            client.set_public_trade_latency(latency.clone());
+        }
         Ok(Box::new(client))
     }
 

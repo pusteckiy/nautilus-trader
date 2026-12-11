@@ -341,6 +341,9 @@ pub struct SimulatedVenueConfig {
     /// If passive fills account for queue position.
     #[builder(default = false)]
     pub queue_position: bool,
+    /// Restrict passive limit fills to compatible public trades.
+    #[builder(default)]
+    pub passive_trade_only: bool,
     /// If one-triggers-other orders wait for the parent to fill completely.
     #[builder(default = false)]
     pub oto_full_trigger: bool,
