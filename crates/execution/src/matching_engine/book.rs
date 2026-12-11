@@ -982,6 +982,7 @@ impl OrderMatchingEngine {
     }
 
     pub(super) fn finish_trade_iteration(&mut self) {
+        self.public_trade_side = AggressorSide::NoAggressor;
         self.last_trade_size = None;
 
         // L1 limit settlement shares this trade's budget until fresh market data replaces it

@@ -9504,3 +9504,57 @@ mod spread_price_allocator {
         value * value
     }
 }
+
+#[rstest]
+fn test_passive_trade_only_uses_l2_for_queue_and_print_for_fill() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (mut engine, cache) = get_queue_engine(instrument, BookType::L2_MBP);
+    engine.config.passive_trade_only = true;
+    engine.config.liquidity_consumption = true;
+    let instrument_id = engine.instrument.id();
+    let bid = Price::from("100.00");
+    let ask = Price::from("101.00");
+    let crossed_ask = Price::from("99.99");
+    let cid = ClientOrderId::from("PRINT-ONLY");
+    let delta = |seq: u64, action, side, price, quantity| {
+        OrderBookDelta::new(
+            instrument_id, action, BookOrder::new(side, price, Quantity::from(quantity), 1),
+            0, seq, seq.into(), seq.into(),
+        )
+    };
+    let trade = |seq: u64, price, size, aggressor_side, id| {
+        TradeTick::new(
+            instrument_id, price, Quantity::from(size), aggressor_side, TradeId::from(id),
+            seq.into(), seq.into(),
+        )
+    };
+    let filled = || cache.borrow().order(&cid).unwrap().filled_qty();
+    engine.process_order_book_delta(&delta(1, BookAction::Add, OrderSide::Buy, bid, "10.000")).unwrap();
+    engine.process_order_book_delta(&delta(2, BookAction::Add, OrderSide::Sell, ask, "10.000")).unwrap();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .price(bid)
+        .quantity(Quantity::from("5.000"))
+        .post_only(true)
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    engine.process_order_book_delta(&delta(3, BookAction::Update, OrderSide::Buy, bid, "3.000")).unwrap();
+    assert_eq!(engine.queue_ahead_total[&cid].1, Quantity::from("3.000").raw());
+
+    engine.process_trade_tick(&trade(4, bid, "9.000", AggressorSide::Buy, "WRONG-SIDE"));
+    assert!(filled().is_zero());
+    assert_eq!(engine.queue_ahead_total[&cid].1, Quantity::from("3.000").raw());
+    engine.process_trade_tick(&trade(5, bid, "4.000", AggressorSide::Sell, "QUEUE-CLEAR"));
+    assert_eq!(filled(), Quantity::from("1.000"));
+
+    engine.process_order_book_delta(&delta(6, BookAction::Delete, OrderSide::Buy, bid, "0.000")).unwrap();
+    engine.process_order_book_delta(&delta(7, BookAction::Add, OrderSide::Sell, crossed_ask, "10.000")).unwrap();
+    assert_eq!(filled(), Quantity::from("1.000"));
+    engine.process_trade_tick(&trade(8, Price::from("100.01"), "5.000", AggressorSide::Sell, "WRONG-PRICE"));
+    assert_eq!(filled(), Quantity::from("1.000"));
+    engine.process_trade_tick(&trade(9, crossed_ask, "1.000", AggressorSide::Sell, "TRADE-THROUGH"));
+    assert_eq!(filled(), Quantity::from("2.000"));
+}

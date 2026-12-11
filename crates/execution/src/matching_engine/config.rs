@@ -49,6 +49,9 @@ pub struct OrderMatchingEngineConfig {
     pub use_market_order_acks: bool,
     #[builder(default)]
     pub queue_position: bool,
+    /// Restrict passive limit fills to compatible public trades.
+    #[builder(default)]
+    pub passive_trade_only: bool,
     #[builder(default)]
     pub oto_full_trigger: bool,
     #[builder(default)]

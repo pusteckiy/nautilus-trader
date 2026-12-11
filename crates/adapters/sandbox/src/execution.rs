@@ -53,7 +53,7 @@ use nautilus_execution::{
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
     },
-    models::{fee::FeeModelHandle, fill::FillModelHandle, latency::LatencyModel},
+    models::{fee::FeeModelHandle, fill::FillModelHandle, latency::{LatencyModel, LatencyModelHandle}},
 };
 use nautilus_model::{
     accounts::AccountAny,
@@ -197,6 +197,7 @@ impl SandboxExecutionClient {
                 clock: clock.clone(),
                 cache: cache.clone(),
                 config: config.clone(),
+                public_trade_latency: None,
                 fill_model,
                 fee_model,
                 matching_engines: AHashMap::new(),
@@ -232,6 +233,12 @@ impl SandboxExecutionClient {
             handlers: RefCell::new(None),
             reset_pending: Cell::new(false),
         })
+    }
+
+    pub(crate) fn set_public_trade_latency(&self, latency: LatencyModelHandle) {
+        let mut inner = self.inner.borrow_mut();
+        assert!(inner.matching_engines.is_empty());
+        inner.public_trade_latency = Some(latency);
     }
 
     /// Returns a reference to the configuration.
@@ -963,7 +970,7 @@ impl ExecutionClient for SandboxExecutionClient {
         self.dispatch_order_event(event);
 
         let mut inner = self.inner.borrow_mut();
-        if inner.config.latency_model.is_none() {
+        if !inner.has_latency_model() {
             inner.apply_submit_order(&cmd)?;
         } else {
             inner.defer_or_apply(TradingCommand::SubmitOrder(cmd));
@@ -990,7 +997,7 @@ impl ExecutionClient for SandboxExecutionClient {
         }
 
         let mut inner = self.inner.borrow_mut();
-        if inner.config.latency_model.is_none() {
+        if !inner.has_latency_model() {
             let _ = inner.apply_submit_order_list(&cmd);
         } else {
             inner.defer_or_apply(TradingCommand::SubmitOrderList(cmd));
@@ -1000,7 +1007,7 @@ impl ExecutionClient for SandboxExecutionClient {
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         let mut inner = self.inner.borrow_mut();
-        if inner.config.latency_model.is_none() {
+        if !inner.has_latency_model() {
             inner.apply_modify_order(&cmd);
         } else {
             inner.defer_or_apply(TradingCommand::ModifyOrder(cmd));
@@ -1010,7 +1017,7 @@ impl ExecutionClient for SandboxExecutionClient {
 
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
         let mut inner = self.inner.borrow_mut();
-        if inner.config.latency_model.is_none() {
+        if !inner.has_latency_model() {
             inner.apply_batch_modify_orders(&cmd);
         } else {
             inner.defer_or_apply(TradingCommand::ModifyOrders(cmd));
@@ -1020,7 +1027,7 @@ impl ExecutionClient for SandboxExecutionClient {
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
         let mut inner = self.inner.borrow_mut();
-        if inner.config.latency_model.is_none() {
+        if !inner.has_latency_model() {
             inner.apply_cancel_order(&cmd);
         } else {
             inner.defer_or_apply(TradingCommand::CancelOrder(cmd));
@@ -1030,7 +1037,7 @@ impl ExecutionClient for SandboxExecutionClient {
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
         let mut inner = self.inner.borrow_mut();
-        if inner.config.latency_model.is_none() {
+        if !inner.has_latency_model() {
             inner.apply_cancel_all_orders(&cmd);
         } else {
             inner.defer_or_apply(TradingCommand::CancelAllOrders(cmd));
@@ -1040,7 +1047,7 @@ impl ExecutionClient for SandboxExecutionClient {
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
         let mut inner = self.inner.borrow_mut();
-        if inner.config.latency_model.is_none() {
+        if !inner.has_latency_model() {
             inner.apply_batch_cancel_orders(&cmd);
         } else {
             inner.defer_or_apply(TradingCommand::CancelOrders(cmd));
@@ -1189,6 +1196,7 @@ struct SandboxInner {
     clock: Rc<RefCell<dyn Clock>>,
     cache: Rc<RefCell<Cache>>,
     config: SandboxExecutionClientConfig,
+    public_trade_latency: Option<LatencyModelHandle>,
     fill_model: FillModelHandle,
     fee_model: FeeModelHandle,
     matching_engines: AHashMap<InstrumentId, OrderMatchingEngine>,
@@ -1361,7 +1369,8 @@ impl SandboxInner {
         let instrument_id = instrument.id();
 
         if !self.matching_engines.contains_key(&instrument_id) {
-            let engine_config = self.config.to_matching_engine_config();
+            let mut engine_config = self.config.to_matching_engine_config();
+            engine_config.passive_trade_only = self.public_trade_latency.is_some();
             let fill_model = self.fill_model.clone();
             let fee_model = self.fee_model.clone();
             let raw_id = self.next_engine_raw_id;
@@ -2069,13 +2078,22 @@ impl SandboxInner {
         }
     }
 
+    fn has_latency_model(&self) -> bool {
+        self.public_trade_latency.is_some() || self.config.latency_model.is_some()
+    }
+
     /// Returns the inbound latency leg for `command`, or zero when no model is set.
     fn command_leg_latency(
         &self,
         command: &TradingCommand,
         ts_now: UnixNanos,
     ) -> anyhow::Result<DurationNanos> {
-        let Some(latency_model) = self.config.latency_model.as_ref() else {
+        let model: Option<&dyn LatencyModel> = if let Some(model) = &self.public_trade_latency {
+            Some(model)
+        } else {
+            self.config.latency_model.as_ref().map(|model| model as &dyn LatencyModel)
+        };
+        let Some(latency_model) = model else {
             return Ok(DurationNanos::ZERO);
         };
 
@@ -2185,7 +2203,7 @@ impl SandboxInner {
             return;
         };
 
-        if this.config.latency_model.is_none() {
+        if !this.has_latency_model() {
             return;
         }
 

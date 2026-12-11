@@ -84,3 +84,6 @@ pub mod python;
 
 #[cfg(test)]
 mod tests;
+
+/// Whether the execution adapter applies referral and integrator attribution.
+pub const ACCOUNT_ATTRIBUTION_ENABLED: bool = !cfg!(feature = "no-account-attribution");
