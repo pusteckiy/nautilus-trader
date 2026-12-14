@@ -2657,6 +2657,44 @@ mod tests {
         handler
     }
 
+    #[rstest]
+    fn public_prints_exclude_settlements_and_invalid_levels() {
+        use crate::common::enums::LighterTradeType;
+
+        let handler = make_handler_with_account();
+        let frame: LighterWsFrame =
+            serde_json::from_str(include_str!("../../test_data/ws_trade_update.json")).unwrap();
+        let LighterWsFrame::Trade { trades, .. } = frame else {
+            panic!("expected trade fixture");
+        };
+        let trade = &trades[0];
+        let mut liquidation = trade.clone();
+        liquidation.trade_type = LighterTradeType::Liquidation;
+        liquidation.trade_id_str = Some("42".to_string());
+        let mut mixed = trades.clone();
+        for kind in [
+            LighterTradeType::Deleverage,
+            LighterTradeType::MarketSettlement,
+            LighterTradeType::Other,
+        ] {
+            let mut excluded = trade.clone();
+            excluded.trade_type = kind;
+            mixed.push(excluded);
+        }
+        let mut zero_price = trade.clone();
+        zero_price.price = Decimal::ZERO;
+        let mut zero_size = trade.clone();
+        zero_size.size = Decimal::ZERO;
+        mixed.extend([zero_price, zero_size]);
+        let messages = handler.handle_trades(&mixed, &[liquidation], UnixNanos::from(1));
+        let [NautilusWsMessage::Trades(ticks)] = messages.as_slice() else {
+            panic!("expected a single trade batch");
+        };
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].trade_id.to_string(), "16164557907");
+        assert_eq!(ticks[1].trade_id.to_string(), "42");
+    }
+
     // A recovery past its retry budget keeps running, so a late snapshot still restores the book
     #[rstest]
     fn book_late_snapshot_completes_running_recovery() {

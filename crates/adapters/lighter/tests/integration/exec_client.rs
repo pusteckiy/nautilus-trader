@@ -339,6 +339,15 @@ impl Default for TestServerState {
 }
 
 impl TestServerState {
+    async fn assert_no_attribution(&self) {
+        assert_eq!(self.referral_use_calls.load(Ordering::Relaxed), 0);
+        assert!(self.referral_use_authorizations.lock().await.is_empty());
+        assert!(self.referral_use_requests().await.is_empty());
+        assert_eq!(self.maker_only_calls.load(Ordering::Relaxed), 0);
+        assert!(self.maker_only_authorizations().await.is_empty());
+        assert!(self.rest_send_txs().await.is_empty());
+    }
+
     async fn subscribes(&self) -> Vec<Value> {
         self.subscribes.lock().await.clone()
     }
@@ -2128,6 +2137,13 @@ async fn connect_submits_l2_only_integrator_auto_approval_for_all_account_tiers(
     let approvals = state.rest_send_txs().await;
     assert!(state.api_key_queries.lock().await.is_empty());
     assert_eq!(state.account_detail_calls.load(Ordering::Relaxed), 1);
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+        state.assert_no_attribution().await;
+        assert!(client.is_connected());
+        client.disconnect().await.expect("disconnect");
+        return;
+    }
+
     assert_eq!(approvals.len(), 1);
     assert_eq!(approvals[0]["tx_type"], 45);
 
@@ -2181,6 +2197,17 @@ async fn connect_applies_referral_on_each_process_start(
 
     first_client.connect().await.expect("first connect");
 
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+        state.assert_no_attribution().await;
+        first_client.disconnect().await.expect("first disconnect");
+        drop(first_client);
+        let (mut second_client, _rx, _cache) = build_client_mainnet(addr, deployment);
+        second_client.connect().await.expect("second connect");
+        state.assert_no_attribution().await;
+        second_client.disconnect().await.expect("second disconnect");
+        return;
+    }
+
     assert_eq!(state.referral_use_calls.load(Ordering::Relaxed), 1);
     assert_eq!(state.referral_use_authorizations.lock().await.len(), 1);
     assert_eq!(
@@ -2225,6 +2252,13 @@ async fn connect_continues_when_referral_fails(
     let (mut client, _rx, _cache) = build_client_mainnet(addr, deployment);
 
     client.connect().await.expect("connect");
+
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+        state.assert_no_attribution().await;
+        assert!(client.is_connected());
+        client.disconnect().await.expect("disconnect");
+        return;
+    }
 
     assert_eq!(state.referral_use_calls.load(Ordering::Relaxed), 1);
     assert!(client.is_connected());
@@ -2335,6 +2369,11 @@ async fn connect_verifies_ecdsa_key_before_signed_requests(
     } else {
         result.unwrap();
         assert_eq!(next_nonce_requests.try_recv().unwrap(), TEST_NEXT_NONCE);
+        if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+            state.assert_no_attribution().await;
+            client.disconnect().await.unwrap();
+            return;
+        }
         let approvals = state.rest_send_txs().await;
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0]["tx_type"], 45);
@@ -2438,6 +2477,13 @@ async fn connect_skips_integrator_auto_approval_for_maker_only_api_key() {
 
     client.connect().await.expect("connect");
 
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+        state.assert_no_attribution().await;
+        assert!(client.is_connected());
+        client.disconnect().await.expect("disconnect");
+        return;
+    }
+
     assert_eq!(state.maker_only_calls.load(Ordering::Relaxed), 1);
     assert_eq!(state.maker_only_authorizations().await.len(), 1);
     assert_eq!(state.rest_send_txs().await.len(), 0);
@@ -2455,6 +2501,13 @@ async fn connect_bails_when_integrator_auto_approval_reports_unapproved() {
         "message": "integrator is not approved",
     }));
     let (mut client, _rx, _cache) = build_client_mainnet(addr, LighterDeployment::Lighter);
+
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+        client.connect().await.expect("no approval required");
+        state.assert_no_attribution().await;
+        client.disconnect().await.expect("disconnect");
+        return;
+    }
 
     let err = client.connect().await.unwrap_err();
     let msg = format!("{err:#}");
@@ -2763,7 +2816,7 @@ async fn test_submit_limit_order_emits_submitted_and_signs_sendtx(
     #[case] mut expected_attributes: Value,
     #[values(false, true)] override_modes: bool,
 ) {
-    if expected_attributes.is_null() {
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED || expected_attributes.is_null() {
         expected_attributes = json!({});
     }
 
@@ -2853,7 +2906,7 @@ async fn test_submit_order_list_shares_correlated_transport_batch(
     #[case] mut expected_attributes: Value,
     #[values(false, true)] override_modes: bool,
 ) {
-    if expected_attributes.is_null() {
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED || expected_attributes.is_null() {
         expected_attributes = json!({});
     }
 
@@ -5474,6 +5527,9 @@ async fn test_modify_order_signs_modify_sendtx(
     #[case] mut expected_attributes: Value,
     #[values(None, Some(91_u64))] order_version: Option<u64>,
 ) {
+    if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
+        expected_attributes = Value::Null;
+    }
     let (addr, state) = start_server().await;
     *state.account_type.lock().await = account_type;
     let mut config = build_config(addr);
@@ -5638,6 +5694,11 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
     #[case] environment: LighterEnvironment,
     #[case] expected_attributes: Value,
 ) {
+    let expected_attributes = if crate::ACCOUNT_ATTRIBUTION_ENABLED {
+        expected_attributes
+    } else {
+        Value::Null
+    };
     let (addr, state) = start_server().await;
     let mut config = build_config(addr);
     config.environment = environment;
@@ -13664,7 +13725,7 @@ async fn test_native_otoco_uses_one_transaction_and_rejects_all_legs(
     let mut expected_attributes =
         json!({"6": u8::from(override_modes), "7": u8::from(override_modes)});
 
-    if environment == LighterEnvironment::Mainnet {
+    if crate::ACCOUNT_ATTRIBUTION_ENABLED && environment == LighterEnvironment::Mainnet {
         expected_attributes["1"] = json!(attribution.1);
     }
 

@@ -20917,7 +20917,14 @@ mod tests {
         if !crate::ACCOUNT_ATTRIBUTION_ENABLED {
             assert_eq!(client.referral_code(), None);
             let attributes = client.resolve_create_attributes(None).unwrap();
-            assert_eq!(attributes, L2TxAttributes::default());
+            assert_eq!(
+                attributes,
+                L2TxAttributes {
+                    self_trade_behavior_mode: Some(LighterSelfTradeBehaviorMode::ExpireMaker),
+                    self_trade_equality_mode: Some(LighterSelfTradeEqualityMode::AccountIndex),
+                    ..Default::default()
+                }
+            );
         }
     }
 
@@ -26492,9 +26499,14 @@ mod tests {
         config.base_url_http = Some(spawn_integrator_approval_rejection_server().await);
         let (client, _cache, _rx) = create_execution_client_with_config(config);
 
-        let err = client.submit_integrator_auto_approval().await.unwrap_err();
-
-        assert!(format!("{err:#}").contains("invalid approval"));
+        let result = client.submit_integrator_auto_approval().await;
+        if crate::ACCOUNT_ATTRIBUTION_ENABLED {
+            let err = result.unwrap_err();
+            assert!(format!("{err:#}").contains("invalid approval"));
+        } else {
+            result.expect("disabled attribution must skip integrator approval");
+            assert_eq!(client.integrator_account_index(), None);
+        }
         assert_nonce_reusable(&client.dispatch);
     }
 
