@@ -1335,6 +1335,7 @@ impl PyLiveNode {
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.node_mut()?
                 .register_external_order_claims(strategy_id, claims)
@@ -1536,16 +1537,16 @@ impl LiveNode {
     /// Requires an initialized Python interpreter with the strategy and configuration
     /// modules on its import path.
     ///
-    /// # Panics
-    ///
-    /// Panics if Python has not been initialized.
-    ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The node is not idle.
     /// - The strategy or configuration path is invalid.
     /// - Python import, construction, or registration fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Python has not been initialized.
     pub fn add_python_strategy_from_config(
         &mut self,
         config: &ImportableStrategyConfig,
@@ -1637,6 +1638,7 @@ impl LiveNode {
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.register_external_order_claims(strategy_id, claims)
                 .map_err(to_pyruntime_err)?;

@@ -1465,6 +1465,8 @@ mod tests {
             index_price: Decimal::from_str("2064.48").unwrap(),
             mark_price: Decimal::from_str("2064.47").unwrap(),
             mid_price: Decimal::from_str("2064.39").unwrap(),
+            best_ask_price: None,
+            best_bid_price: None,
             open_interest: Decimal::from_str("27250.8411").unwrap(),
             open_interest_limit: Decimal::from_str("50000.0000").unwrap(),
             funding_clamp_small: Decimal::from_str("0.0001").unwrap(),
@@ -1478,6 +1480,8 @@ mod tests {
             daily_price_low: Decimal::new(231_181, 2),
             daily_price_high: Decimal::new(2_398, 0),
             daily_price_change: Decimal::new(16_854_147_780_232_130, 17),
+            base_interest_rate: None,
+            premium: None,
         }
     }
 
@@ -1487,6 +1491,8 @@ mod tests {
             market_id: 2048,
             index_price: Decimal::from_str("1.000000").unwrap(),
             mid_price: Decimal::from_str("1.000001").unwrap(),
+            best_ask_price: None,
+            best_bid_price: None,
             last_trade_price: Decimal::from_str("1.000002").unwrap(),
             daily_base_token_volume: Decimal::from(1000),
             daily_quote_token_volume: Decimal::new(10_001, 1),
@@ -1636,7 +1642,19 @@ mod tests {
         assert_eq!(quote.ask_price, Price::from("2064.48"));
         assert_eq!(quote.bid_size, Quantity::from("1.0392"));
         assert_eq!(quote.ask_size, Quantity::from("0.4950"));
-        assert_eq!(quote.ts_event, UnixNanos::from(1_774_883_844_933_000_000),);
+        let frame_time = UnixNanos::from(1_774_883_844_933_000_000);
+        if cfg!(feature = "native-ticker-time") {
+            assert_eq!(quote.ts_event, UnixNanos::from(1_774_883_844_921_166_000));
+        } else {
+            assert_eq!(quote.ts_event, frame_time);
+        }
+        assert_eq!(quote.ts_init, UnixNanos::from(1));
+
+        let missing = LighterTicker { last_updated_at: 0, ..ticker };
+        let fallback = parse_ws_quote_tick(&missing, &instrument, 1_774_883_844_933, UnixNanos::from(1))
+            .unwrap()
+            .expect("missing native timestamp falls back to frame time");
+        assert_eq!(fallback.ts_event, frame_time);
     }
 
     #[rstest]
@@ -1877,13 +1895,17 @@ mod tests {
             tx_hash: "019f2b9c".to_string(),
             trade_type: LighterTradeType::Trade,
             market_id: 0,
+            market_kind: None,
+            market_symbol: None,
             size: Decimal::from_str("0.1336").unwrap(),
             price: Decimal::from_str("2181.83").unwrap(),
             usd_amount: Decimal::from_str("291.492488").unwrap(),
             ask_id: 281_476_612_587_355,
             ask_id_str: Some("281476612587355".to_string()),
+            ask_order_version: None,
             bid_id: 562_948_334_068_259,
             bid_id_str: Some("562948334068259".to_string()),
+            bid_order_version: None,
             ask_client_id: 363_283,
             ask_client_id_str: Some("363283".to_string()),
             bid_client_id: 23_004_521_241,
@@ -1894,15 +1916,23 @@ mod tests {
             block_height: 198_321_831,
             timestamp: 1_773_854_156_654,
             taker_fee: Some(196),
+            integrator_taker_fee: None,
+            integrator_taker_fee_collector_index: None,
             taker_position_size_before: None,
             taker_entry_quote_before: None,
             taker_initial_margin_fraction_before: None,
             taker_position_sign_changed: None,
+            taker_allocated_margin_usdc_before: None,
+            taker_allocated_margin_usdc_after: None,
             maker_fee: Some(28),
+            integrator_maker_fee: None,
+            integrator_maker_fee_collector_index: None,
             maker_position_size_before: None,
             maker_entry_quote_before: None,
             maker_initial_margin_fraction_before: None,
             maker_position_sign_changed: None,
+            maker_allocated_margin_usdc_before: None,
+            maker_allocated_margin_usdc_after: None,
             transaction_time: 1_773_854_156_686_065,
             ask_account_pnl: None,
             bid_account_pnl: None,
@@ -1923,8 +1953,11 @@ mod tests {
             order_index: 281_476_929_510_110,
             client_order_index: 42,
             order_id: "281476929510110".to_string(),
+            order_version: None,
             client_order_id: "42".to_string(),
             market_index: 0,
+            market_kind: None,
+            market_symbol: None,
             owner_account_index: 1234,
             initial_base_amount: Decimal::from_str("0.0050").unwrap(),
             price: Decimal::from_str("2352.74").unwrap(),
@@ -1952,6 +1985,7 @@ mod tests {
             integrator_fee_collector_index: "0".to_string(),
             integrator_taker_fee: Decimal::ZERO,
             integrator_maker_fee: Decimal::ZERO,
+            order_flags: None,
             block_height: 227_535_532,
             timestamp: 1_777_941_383_576,
             created_at: 1_777_941_383_576,
@@ -1971,13 +2005,17 @@ mod tests {
             tx_hash: "000000128b1ee814".to_string(),
             trade_type: LighterTradeType::Trade,
             market_id: 0,
+            market_kind: None,
+            market_symbol: None,
             size: Decimal::from_str("0.1336").unwrap(),
             price: Decimal::from_str("2352.73").unwrap(),
             usd_amount: Decimal::from_str("314.324728").unwrap(),
             ask_id: 281_476_929_510_102,
             ask_id_str: Some("281476929510102".to_string()),
+            ask_order_version: None,
             bid_id: 562_947_905_631_053,
             bid_id_str: Some("562947905631053".to_string()),
+            bid_order_version: None,
             ask_client_id: 0,
             ask_client_id_str: Some("0".to_string()),
             bid_client_id: 7_001_011_966,
@@ -1996,15 +2034,23 @@ mod tests {
             block_height: 227_535_535,
             timestamp: 1_777_941_384_181,
             taker_fee: Some(196),
+            integrator_taker_fee: None,
+            integrator_taker_fee_collector_index: None,
             taker_position_size_before: None,
             taker_entry_quote_before: None,
             taker_initial_margin_fraction_before: None,
             taker_position_sign_changed: None,
+            taker_allocated_margin_usdc_before: None,
+            taker_allocated_margin_usdc_after: None,
             maker_fee: Some(28),
+            integrator_maker_fee: None,
+            integrator_maker_fee_collector_index: None,
             maker_position_size_before: None,
             maker_entry_quote_before: None,
             maker_initial_margin_fraction_before: None,
             maker_position_sign_changed: None,
+            maker_allocated_margin_usdc_before: None,
+            maker_allocated_margin_usdc_after: None,
             transaction_time: 1_777_941_384_181_586,
             ask_account_pnl: None,
             bid_account_pnl: None,
@@ -2654,6 +2700,7 @@ mod tests {
             liquidation_price: Decimal::from_str("1900.123456789123456789").unwrap(),
             total_funding_paid_out: Some(Decimal::from_str("0.05").unwrap()),
             margin_mode: 0,
+            margin_set_flag: None,
             allocated_margin: Decimal::from_str("176.25").unwrap(),
             total_discount: Some(Decimal::ZERO),
         };
@@ -2707,6 +2754,7 @@ mod tests {
             liquidation_price: Decimal::from_str("3000.00").unwrap(),
             total_funding_paid_out: None,
             margin_mode: 0,
+            margin_set_flag: None,
             allocated_margin: Decimal::from_str("90.00").unwrap(),
             total_discount: None,
         };
@@ -2757,6 +2805,7 @@ mod tests {
             liquidation_price: Decimal::ZERO,
             total_funding_paid_out: None,
             margin_mode: 0,
+            margin_set_flag: None,
             allocated_margin: Decimal::ZERO,
             total_discount: None,
         };
@@ -2798,6 +2847,7 @@ mod tests {
             locked_balance: Decimal::from_str("1.000000").unwrap(),
             margin_balance: Decimal::ZERO,
             margin_mode: Ustr::default(),
+            multiplier: None,
         };
 
         let balance = account_balance_from_lighter_asset(&asset).unwrap();
@@ -2822,6 +2872,7 @@ mod tests {
             locked_balance: Decimal::ZERO,
             margin_balance: Decimal::from_str("40.000000").unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         };
 
         let balance = account_balance_from_lighter_asset(&asset).unwrap();
@@ -2842,6 +2893,7 @@ mod tests {
             locked_balance: Decimal::from_str("1.000000").unwrap(),
             margin_balance: Decimal::from_str("40.000000").unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         };
 
         let balance = account_balance_from_lighter_asset(&asset).unwrap();
@@ -2908,6 +2960,7 @@ mod tests {
             locked_balance: Decimal::ZERO,
             margin_balance: Decimal::from_str("40.000000").unwrap(),
             margin_mode: Ustr::from("disabled"),
+            multiplier: None,
         };
 
         let balances = vec![account_balance_from_lighter_asset(&asset).unwrap()];

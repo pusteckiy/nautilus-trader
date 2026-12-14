@@ -76,28 +76,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let raw = LighterRawHttpClient::new(environment, None, 30, None)?;
     let client = LighterHttpClient::from_raw_with_registry(raw, Arc::default());
+    client.verify_ecdsa_api_key(Some(&credential)).await?;
 
     let auth = build_auth_token_for(&credential)?;
     println!("Auth token minted ({} chars)", auth.expose_secret().len());
 
     // Mirror production; probe `L` keeps the explicit negative case.
     let query = LighterTradesQuery {
-        authorization: None,
         auth: Some(auth.clone()),
-        market_id: None,
         account_index: Some(credential.account_index()),
-        order_index: None,
-        order_index_str: None,
-        integrator_account_index: None,
         sort_by: LighterTradeSortBy::Timestamp,
         sort_dir: Some(LighterSortDirection::Desc),
-        cursor: None,
-        from_timestamp: None,
-        ask_filter: None,
-        role: None,
-        trade_type: None,
         limit: LIGHTER_REST_PAGE_SIZE,
-        aggregate: None,
+        ..Default::default()
     };
 
     println!("Probe #1: mirror of generate_fill_reports (no market_id, no from_timestamp)");
@@ -290,22 +281,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== URL serialized from our struct (probe #1 shape) ===");
 
     let probe1 = LighterTradesQuery {
-        authorization: None,
         auth: Some(auth.clone()),
-        market_id: None,
         account_index: Some(credential.account_index()),
-        order_index: None,
-        order_index_str: None,
-        integrator_account_index: None,
         sort_by: LighterTradeSortBy::Timestamp,
         sort_dir: Some(LighterSortDirection::Desc),
-        cursor: None,
-        from_timestamp: None,
-        ask_filter: None,
-        role: None,
-        trade_type: None,
         limit: LIGHTER_REST_PAGE_SIZE,
-        aggregate: None,
+        ..Default::default()
     };
 
     let mut serialized = url::Url::parse("https://x/api/v1/trades")?;

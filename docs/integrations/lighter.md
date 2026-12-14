@@ -5,7 +5,8 @@ perpetual futures, with Ethereum zero-knowledge rollup settlement and off-chain 
 sequencing. The adapter supports both Lighter and its Robinhood Chain deployment.
 
 The `nautilus-lighter` crate provides Rust data and execution clients, typed REST and WebSocket
-models, and an in-tree L2 signer using Schnorr signatures over ECgFp5.
+models, and native L2 signing. Lighter Core (the `Lighter` deployment) accepts ECDSA and Schnorr API
+keys. Robinhood Chain accepts Schnorr keys.
 
 :::warning[Signing safety]
 Do not create NautilusTrader instances with Python `os.fork()` or the `multiprocessing` `fork` start
@@ -192,12 +193,12 @@ Do not mix accounts or keys across rows, even between testnets with signing chai
 1. Sign in to the target deployment. Select or create the trading account and intended sub-account
    before generating its API key.
 1. Follow Lighter's
-   [account-index lookup](https://apidocs.lighter.xyz/docs/get-started#find-your-account-index)
-   against the deployment's REST URL. Replace the Robinhood Mainnet URL below for
+   [account-index lookup](https://docs.lighter.xyz/api/account/accountsbyl1address)
+   against the deployment's REST URL. Replace the Lighter Mainnet URL below for
    [other deployments](#deployments-and-environments):
 
    ```bash
-   LIGHTER_SETUP_API_URL="https://api.rh.lighter.xyz"
+   LIGHTER_SETUP_API_URL="https://mainnet.zklighter.elliot.ai"
    LIGHTER_SETUP_L1_ADDRESS="0xYOUR_ETHEREUM_ADDRESS"
 
    curl -sS --get \
@@ -207,15 +208,53 @@ Do not mix accounts or keys across rows, even between testnets with signing chai
 
    Read the selected `sub_accounts` entry's `index`. A wallet can own a main account and sub-accounts,
    each with separate indexes and keys.
-1. On the selected account's API key page, choose **Generate API Key**. Use an unused index in `[4, 254]`.
-   Lighter's [API key documentation](https://apidocs.lighter.xyz/docs/api-keys) reserves `[0, 3]` for its
-   interfaces, and `255` is an API query sentinel. Robinhood also reserves `157`. See
-   [Robinhood API keys](https://apidocs.lighter.xyz/docs/lighter-rh#api-keys).
-1. Save the generated private key before closing the dialog. Lighter does not display it again.
+
+Use ECDSA or Schnorr on Lighter Core mainnet and testnet. Use Schnorr on Robinhood Chain.
+If you already have a supported key on your selected account, skip to
+[configuration](#configure-and-verify-the-key).
+
+Use an unused API key index in `[4, 254]` when registering a key. Lighter reserves `[0, 3]` for its
+apps, and Robinhood also reserves `157`. To list occupied slots, use `api_key_index=255` in the
+[key lookup below](#configure-and-verify-the-key). Registering a key at an occupied index replaces
+the previous key. See
+[Lighter API keys](https://docs.lighter.xyz/developers/integration-guides/api-keys).
+
+### Create an ECDSA key on Lighter Core
+
+On the selected account's API key page, choose **Generate API Key**. The Core app generates an ECDSA
+key by default. Approve registration with the account's L1 wallet. Save the generated L2 API private
+key and its slot index before closing the dialog. Lighter does not display the private key again.
+
+For programmatic registration, follow Lighter's
+[Python SDK example](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#python-and-go).
+Use `lighter-sdk` 1.3.2 or later. Generate a fresh key with `lighter.create_api_key()`, initialize
+`SignerClient` with that private key at the chosen slot, and call `change_api_key()` with the new
+public key, the slot, and the account owner's L1 key. Use the REST URL and L2 signing chain ID
+for the selected [deployment and environment](#deployments-and-environments).
+For a smart-contract wallet or multisig, use Lighter's
+[on-chain registration procedure](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#on-chain-smart-contract-wallets-multi-sig).
+
+### Create a Schnorr key
+
+On Robinhood Chain, choose **Generate API Key** on the selected account's API key page to generate
+a Schnorr key. Approve registration with the account's L1 wallet. Save the L2 API private key and its
+slot index before closing the dialog. See
+[Robinhood API keys](https://docs.lighter.xyz/developers/robinhood-chain/overview#api-keys).
+
+To generate a Schnorr key on Lighter Core, use the same SDK registration steps with
+`lighter.create_schnorr_api_key()` as the generator. The SDK selects the registration transaction
+type from the generated public key. See
+[Lighter's key-type guidance](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#using-the-sdks).
+
+### Configure and verify the key
+
 1. Set `account_index`, `api_key_index`, and `private_key` directly or through
-   [environment variables](#api-credentials). The Nautilus `account_id` is separate from the venue index:
-   use the table's issuer, such as `LIGHTER-001` or `LIGHTER_ROBINHOOD-001`.
-1. Confirm that the target deployment recognizes the selected account and key indexes:
+   [environment variables](#api-credentials). Use the registered L2 API private key in hex.
+   Keep the L1 wallet private key out of Nautilus configuration and environment variables.
+   The wallet key has the same hex format as an ECDSA API key, so its format cannot distinguish them.
+   The Nautilus `account_id` is separate from the venue index. Use the table's issuer, such as
+   `LIGHTER-001` or `LIGHTER_ROBINHOOD-001`.
+1. Wait for the registered key to appear at the selected account and API key index.
 
    ```bash
    LIGHTER_SETUP_ACCOUNT_INDEX="123456"
@@ -227,8 +266,16 @@ Do not mix accounts or keys across rows, even between testnets with signing chai
      --data-urlencode "api_key_index=${LIGHTER_SETUP_API_KEY_INDEX}"
    ```
 
-Success returns `"code": 200` and the selected key, confirming the indexes without exposing or validating
-the private key.
+Success returns `"code": 200` and a row with the selected indexes. On Lighter Core, check that
+`key_type` is `1` for ECDSA or `0` for Schnorr. For ECDSA, `public_key` contains a
+[Lighter-derived address](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys#how-the-api-shows-ecdsa-keys).
+The lookup returns only public metadata. See [API credentials](#api-credentials) for the ECDSA
+startup check.
+
+For Schnorr on Core or Robinhood Chain, initialize Lighter's Python SDK `SignerClient` with the
+selected REST URL, L2 signing chain ID, account index, and `api_private_keys={api_key_index: private_key}`
+using the same L2 API private key configured in Nautilus. Call `check_client()` locally. A return
+value of `None` confirms that the derived Schnorr public key matches `public_key` at the selected slot.
 
 :::warning
 Lighter API keys authorize trading, private account access, and some withdrawal operations. Store
@@ -333,6 +380,10 @@ shorter periods: subscriptions reject `1w` locally. REST requests accept it, but
 REST history skips gap rows with missing, null, or nonpositive OHLC values: they cannot form valid
 Nautilus bars. Later valid rows still load.
 
+Set `LighterCandlesQuery.merge_mark_price` to `true` to merge mark-price samples into REST trade candles.
+`LighterCandle` keeps optional uppercase `O`, `H`, `L`, and `C` fields for unadjusted prices that differ
+from lowercase OHLC. Nautilus bar history uses lowercase OHLC and leaves the option unset.
+
 ### Instrument status and trades
 
 Instrument status subscriptions replay cached `orderBookDetails` status or fetch a REST snapshot.
@@ -393,9 +444,9 @@ Deltas and depth share a recovery episode for each market:
 Recovery never ends in a failed state. Rejected replacements and subscriptions replayed after reconnect keep
 retrying at the growing interval. A late snapshot still restores the book.
 
-A venue subscription failure other than rate limiting fails a waiting initial subscribe call, even during recovery.
-Recovery continues only if another consumer remains. Later subscriptions start afresh; other markets
-recover independently.
+A venue rejection attributed to the book (`30012`) fails a waiting initial subscribe call, even
+during recovery. Recovery continues only if another consumer remains. Later subscriptions start
+afresh, and other markets recover independently.
 
 See [Order book recovery ownership](../developer_guide/adapters.md#order-book-recovery-ownership)
 for the shared recovery machinery and adapter responsibilities.
@@ -727,13 +778,17 @@ Python do not expose them.
 The generic `CancelAllOrders` command retains its instrument and side filters and uses per-order
 cancellations.
 
+For low-level signing, set `CancelAllOrdersTxInfo.cancel_all_market_index` to scope an immediate
+cancellation to one market. `None` and `255` select all markets. Both scheduled modes require
+an all-market selector.
+
 A direct execution-client `CancelOrder` for a cached terminal order still sends the venue-ID request.
 A venue rejection emits `OrderCancelRejected` with the command ID and preserves the cached terminal state.
 An acknowledgement keeps the command pending until transaction and order recovery resolve it.
 Strategy cancellation methods filter closed orders before adapter dispatch.
 
 :::warning
-Native cancellation affects **all open orders on the account**, across markets and strategies,
+Account-wide cancellation affects **all open orders on the account**, across markets and strategies,
 including orders absent from the local cache. It does not close positions. Use a dedicated account
 when other applications also trade on Lighter.
 :::
@@ -885,6 +940,17 @@ Matching `account_tx` failures emit `OrderModifyRejected`. Executed results emit
 current WebSocket order shape matches. A `sendTx` or `sendTxBatch` acknowledgement alone does not confirm
 execution. Unresolved modifications use bounded REST transaction and order lookups starting two seconds
 after submission; see [outcome recovery](#outcome-recovery).
+
+Set `order_version` in `ModifyOrder.params` to enable version checks. Omit it to submit a
+versionless modification.
+
+- Use an integer in `[1, 281474976710655]`.
+- The adapter emits `OrderModifyDenied` for invalid values and versions at or below the latest
+  observed version, including versions restored during reconciliation.
+- Lighter can reject a stale version if its order state has advanced.
+
+When a WebSocket or REST order update includes a version, it must report the requested version or
+higher to confirm a versioned modification.
 
 While an amend is pending, affected WebSocket order updates and fills wait for the amend outcome
 or terminal recovery. HTTP reports that could apply the amend or fills wait for those events to
@@ -1047,6 +1113,11 @@ and `1000` is 10% (10x).
 `UpdateLeverage`, `CancelAllOrders`, modify orders with integrator attributes, conditional create
 orders, and `CreateGroupedOrders` are byte-pinned against the compiled `lighter-go` v1.0.12 signer.
 Create, cancel, modify, grouped orders, and leverage updates include market IDs above 16 and 32 bits.
+Versioned modifications and market-filtered immediate cancellations have additional vectors from
+the signer distributed with `lighter-sdk` 1.3.2.
+
+`TxInfoJson` returns an error when transaction attributes violate the same restrictions checked
+before signing.
 
 ### Order querying and reconciliation
 
@@ -1077,6 +1148,22 @@ Create, cancel, modify, grouped orders, and leverage updates include market IDs 
 - **Report collection**: WebSocket and REST processing continue with other orders. Bulk REST order
   report generation fails as incomplete; mass status retains the collected reports.
 - **Fill reports**: order classification does not affect fill report mapping.
+- **Wire order versions**: `LighterOrder` retains `order_version` and `LighterTrade` retains
+  `ask_order_version` and `bid_order_version` when Lighter supplies them.
+
+**Raw REST queries**
+
+- **Trades.** `LighterTradesQuery.market_types` sends `market_type` as `all` or a comma-separated list
+  of `perp`, `spot`, and `bo` (binary options). The default sort key is `trade_id`. The endpoint accepts
+  only descending sort. [Trades API](https://docs.lighter.xyz/api/orders/trades)
+- **Trade exclusions.** Pass a decimal order ID string in `skip_ask_order_id` or `skip_bid_order_id`
+  to request exclusion of that order's fills on the corresponding side. The client forwards the IDs
+  and returns the venue's trades. Lighter Core mainnet tests returned the same trades with or without
+  the IDs, including with aggregation.
+- **Active and inactive orders.** `market_type` accepts `all`, `perp`, or `spot`.
+- **Accounts.** Pass `next_cursor` as `cursor` in the next `LighterAccountQuery`. `active_only` hides
+  market rows with saved leverage and margin settings and no open position. `LighterAccountDetail`
+  exposes only account identity and status, independent of the filter. [Accounts API](https://docs.lighter.xyz/api/account/account)
 
 Authenticated inactive-order and fill pagination rejects repeated cursors and stops after 1,000 pages.
 Fill reconciliation is repeatable across calls and suppresses fills already emitted by WebSocket.
@@ -1143,6 +1230,9 @@ It is available through `NautilusWsMessage::Raw` only without an execution conte
 not expose it in typed account or position reports. Frames are processed in receive order without
 timestamp filtering or deduplication, and report timestamps remain unchanged.
 
+`GET /api/v1/tx` and `account_tx` retain optional receipt timestamps. `queued_at` and `executed_at`
+use milliseconds. `transaction_time` uses microseconds. [Transaction API](https://docs.lighter.xyz/api/transactions/tx)
+
 `NautilusWsMessage::Raw` carries each frame as received, including its `subscribed/` or `update/`
 type and fields the adapter does not model.
 
@@ -1174,6 +1264,9 @@ as flat only with current coverage. Unmapped or malformed rows leave mass status
 
 Incremental `update/account_all_positions` frames replace nonzero positions, flatten explicit zeros,
 and retain omitted markets. Empty updates retain all positions.
+
+Snapshots and updates retain binary-options positions (`bo_positions`) as JSON. Nautilus perpetual
+position reports use the `positions` map.
 
 | Feature                 | Perpetuals | Spot | Notes                                                       |
 | ----------------------- | ---------- | ---- | ----------------------------------------------------------- |
@@ -1238,7 +1331,18 @@ Historical funding requests use public `/api/v1/fundings`, not account-specific 
 ## Account tiers
 
 Account tiers set latency, rate limits, and fees. Standard is the default tier on both deployments.
-The client logs `GET /api/v1/account`'s tier, including unknown `account_type` values.
+Lighter uses both Premium and Advanced for the same tier. At debug level, the execution client
+logs a tier label derived from the numeric `account_type` in `GET /api/v1/account`, including
+unrecognized codes.
+
+- Use authenticated [`accountLimits`](https://docs.lighter.xyz/api/account/accountlimits) for the
+  account's current tier and maker and taker fee ticks.
+- Use [`feeTiers`](https://docs.lighter.xyz/api/binary-options/feetiers) for Core's public spot and
+  perpetual schedules.
+
+One tick is 0.01 bps (a fractional rate of 0.000001). For simulations, set the fractional fee rates
+in `MakerTakerFeeModel` for the period being simulated. The model uses the same schedule throughout
+the run. Live commissions use the reported fill fee ticks.
 
 All tiers on both mainnets use [zero-fee integrator attribution](#integrator-attribution).
 Quotas never rise automatically, and local overrides do not grant higher venue limits.
@@ -1246,14 +1350,17 @@ Quotas never rise automatically, and local overrides do not grant higher venue l
 ### Lighter Mainnet
 
 [Lighter account types](https://apidocs.lighter.xyz/docs/account-types) and
-[rate limits](https://apidocs.lighter.xyz/docs/rate-limits) specify:
+[rate limits](https://apidocs.lighter.xyz/docs/rate-limits) describe the tier rules.
+Plus charges 0.5 bps on both sides before the
+[December 13, 2026 upgrade at 13:00 UTC](https://t.me/lighter_announcements/505).
+The table shows the [Plus fee schedule after the upgrade](https://t.me/lighter_api_updates/211).
 
-| Tier     | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
-| -------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
-| Standard | 0 ms / 300 ms         | 300 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
-| Premium  | 0 ms / 140 ms         | 0 ms           | 24,000 weighted       | [4,000, 72,000] requests            | [0.28, 0.40] / [1.96, 2.80] bps |
-| Plus     | 0 ms / 300 ms         | 300 ms         | 24,000 weighted       | 4,000 requests                      | 0.5 / 0.5 bps                   |
-| Builder  | -                     | -              | 240,000 weighted      | Standard limits                     | -                               |
+| Tier             | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
+| ---------------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
+| Standard         | 0 ms / 300 ms         | 300 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
+| Premium/Advanced | 0 ms / 140 ms         | 0 ms           | 24,000 weighted       | [4,000, 72,000] requests            | [0.28, 0.40] / [1.96, 2.80] bps |
+| Plus             | 0 ms / 300 ms         | 300 ms         | 24,000 weighted       | 4,000 requests                      | 0.4 / 1 bps after the upgrade   |
+| Builder          | -                     | -              | 240,000 weighted      | Standard limits                     | -                               |
 
 Premium limits and fee discounts scale with staked LIT, including fee credits. The maximum
 72,000-request transaction quota requires the 500,000-LIT tier. Standard and Plus modifications have
@@ -1261,15 +1368,22 @@ Premium limits and fee discounts scale with staked LIT, including fee credits. T
 
 ### Robinhood Mainnet
 
-Use Robinhood's [account types](https://apidocs.rh.lighter.xyz/docs/account-types) and
-[rate limits](https://apidocs.rh.lighter.xyz/docs/rate-limits), which differ from Lighter Mainnet:
+See Lighter's [Robinhood Chain account tiers](https://docs.lighter.xyz/developers/robinhood-chain/overview#account-tiers)
+and [rate limits](https://docs.lighter.xyz/developers/reference/rate-limits).
 
-| Tier     | Maker / taker latency | Cancel latency | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
-| -------- | --------------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
-| Standard | 200 ms / 300 ms       | 200 ms         | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
-| Premium  | 0 ms / [150, 200] ms  | 0 ms           | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
-| Plus     | 200 ms / 300 ms       | 200 ms         | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
-| Builder  | -                     | -              | 150,000 weighted      | 25,000 requests                     | -                               |
+| Tier             | Maker / taker latency | Cancel latency | Subaccount cap | REST limit per minute | `sendTx` / `sendTxBatch` per minute | Maker / taker fees              |
+| ---------------- | --------------------- | -------------- | -------------- | --------------------- | ----------------------------------- | ------------------------------- |
+| Standard         | 0 ms / 300 ms         | 300 ms         | 4              | 60 requests           | Shared 60 requests with REST        | 0 / 0                           |
+| Premium/Advanced | 0 ms / 140 ms         | 0 ms           | 64             | 24,000 weighted       | [4,000, 24,000] requests            | [0.84, 1.20] / [2.45, 3.50] bps |
+| Plus             | 0 ms / 300 ms         | 300 ms         | 16             | 120,000 weighted      | 8,000 requests                      | 1.5 / 1.5 bps                   |
+| Builder          | -                     | -              | -              | 150,000 weighted      | 25,000 requests                     | -                               |
+
+Standard and Plus amendments have a 300 ms delay. The zero maker delay applies to post-only orders.
+Earlier transactions on the same API key can add
+[queue time](https://docs.lighter.xyz/developers/getting-started/core-concepts#use-separate-api-keys-for-independent-workloads).
+
+Existing subaccounts above the cap remain usable. Lighter blocks
+[new subaccount creation](https://t.me/lighter_api_updates/210) while the count is at or above the tier cap.
 
 Premium tiers depend on 14-day trading volume, with the best tier above $500 million. The Plus fee
 is 1.5 bps for all order types from
@@ -1353,13 +1467,6 @@ available in the venue's rolling minute (Lighter Core, per
 [`sendTx`](https://docs.lighter.xyz/api/transactions/sendtx)). Premium accounts return it; the adapter does
 not use it for pacing, which still uses `sendtx_quota_per_min`.
 
-Clients with identical WebSocket URL strings share a 200-message/minute non-transaction control limiter. The default
-data URL's `readonly=true` separates it from execution. Budget combined control traffic within the per-IP limit.
-
-Each connection's subscription gate permits 35 unacknowledged requests, governed by acknowledgement latency,
-not send rate. It does not enforce the venue's 50-message per-IP ceiling across connections.
-`sendTx` and `sendTxBatch` consume neither the client-message bucket nor the venue inflight cap.
-
 The tier limits below apply to [Lighter Mainnet](https://apidocs.lighter.xyz/docs/rate-limits).
 For Robinhood quotas, use its [account-tier table](#robinhood-mainnet).
 
@@ -1422,24 +1529,50 @@ Robinhood's dedicated rate-limit reference.
 
 ### Transport limits
 
-| Endpoint or transport                  | Limit               | Notes                                                            |
-| -------------------------------------- | ------------------- | ---------------------------------------------------------------- |
-| `/api/v1/trades`                       | 100 rows            | Adapter paginates reconciliation at this cap.                    |
-| `/api/v1/accountInactiveOrders`        | 100 rows            | Adapter follows `next_cursor` at this cap.                       |
-| `/api/v1/orderBookOrders`              | 250 orders per side | Adapter aggregates these orders into L2 price levels.            |
-| `/api/v1/candles`                      | 500 rows            | Adapter caps REST bar pages at this venue maximum.               |
-| `/api/v1/fundings`                     | 750 rows            | Venue cap; adapter requests 100 rows per page.                   |
-| WebSocket connections                  | 255 / IP            | Venue limit.                                                     |
-| WebSocket subscriptions / connection   | 500                 | Venue limit.                                                     |
-| WebSocket subscriptions / IP           | 5,000               | Venue limit.                                                     |
-| WebSocket unique accounts / connection | 500                 | Venue limit.                                                     |
-| WebSocket unique accounts / IP         | 5,000               | Venue limit.                                                     |
-| WebSocket connections / minute         | 255                 | Venue limit.                                                     |
-| WebSocket client messages / minute     | 200                 | Paces non-tx frames; heartbeat pings bypass it.                  |
-| WebSocket inflight messages            | 50 / IP             | Subscription gate allows 35 outstanding requests per connection. |
-| WebSocket `sendTxBatch` batch size     | 15 txs              | Adapter cap per request; larger commands split into batches.     |
-| WebSocket keepalive                    | 2 minutes           | Adapter sends heartbeats every 30 seconds.                       |
-| WebSocket outbound command queue       | Not capped          | Paced before writes; no queue-depth cap.                         |
+| Endpoint or transport              | Limit               | Notes                                                        |
+| ---------------------------------- | ------------------- | ------------------------------------------------------------ |
+| `/api/v1/trades`                   | 100 rows            | Adapter paginates reconciliation at this cap.                |
+| `/api/v1/accountInactiveOrders`    | 100 rows            | Adapter follows `next_cursor` at this cap.                   |
+| `/api/v1/orderBookOrders`          | 250 orders per side | Adapter aggregates these orders into L2 price levels.        |
+| `/api/v1/candles`                  | 500 rows            | Adapter caps REST bar pages at this venue maximum.           |
+| `/api/v1/fundings`                 | 750 rows            | Venue cap; adapter requests 100 rows per page.               |
+| WebSocket `sendTxBatch` batch size | 15 txs              | Adapter cap per request; larger commands split into batches. |
+| WebSocket keepalive                | 2 minutes           | Adapter sends heartbeats every 30 seconds.                   |
+| WebSocket outbound command queue   | Not capped          | Paced before writes; no queue-depth cap.                     |
+
+### WebSocket limits
+
+[Lighter Core mainnet](https://docs.lighter.xyz/developers/reference/rate-limits#websocket-limits)
+shares these limits across connections from the same IP.
+
+| Core mainnet tier                    | Connections | Subscriptions | Unique accounts | Client messages per minute |
+| ------------------------------------ | ----------- | ------------- | --------------- | -------------------------- |
+| Default                              | 50          | 1,000         | 200             | 200                        |
+| Premium/Advanced (1,000+ staked LIT) | 255         | 5,000         | 5,000           | 1,000                      |
+| Builder                              | 255         | 10,000        | 10,000          | 10,000                     |
+
+Unauthenticated connections, Standard and Plus accounts, and Premium/Advanced accounts below the
+staking threshold use the default tier. Higher limits require [connection authentication](#private-authentication)
+and a qualifying master account. The adapter uses the default tier. All tiers allow 1,000 subscriptions
+per connection and 50 in-flight messages per IP.
+[Robinhood Chain](https://docs.lighter.xyz/developers/reference/rate-limits#websocket-limits-1) has
+separate limits.
+
+Subscriptions, authentication messages, and JSON pings count toward the client-message budget.
+The adapter sends WebSocket ping frames for heartbeats, which are exempt. `sendTx` and `sendTxBatch`
+use the transaction budget and are exempt from the client-message and in-flight limits. Opening a
+WebSocket consumes REST quota (`GET /stream`, weight 90).
+
+The adapter shares a control-message limiter within each process across clients with identical
+WebSocket URLs. It allows a burst of 50 messages and refills at 200 per minute. The default data URL
+includes `readonly=true`, so it uses a separate limiter from execution. Budget combined traffic
+across clients and processes sharing an IP, including room for reconnects.
+
+Each socket admits up to 35 unacknowledged subscribe requests. Budget the venue's 50 in-flight messages
+across all sockets on the IP. A message-rate (`30009`) or in-flight (`30010`) rejection triggers
+[book recovery](#retry-limits-and-reconnects) for pending books. Other pending subscriptions retry up
+to five times before the current attempt fails. A failed replay keeps its subscription intent for
+the next reconnect.
 
 ### Historical request limits
 
@@ -1483,6 +1616,11 @@ last update falls outside `open_check_lookback_mins`, which defaults to 60 minut
 closes, including `1012`, use the same reconnect path.
 
 ### Private authentication
+
+The adapter authenticates private channel subscriptions after the WebSocket opens. It leaves the
+connection unauthenticated. Lighter uses [connection authentication](https://docs.lighter.xyz/api/websocket#connection)
+for higher limits. Keep auth tokens out of `base_url_ws` because Rust config debug output includes the
+full URL and its query parameters.
 
 Private auth tokens last at most 8 hours. The adapter mints 7-hour tokens and rotates and resubscribes
 every 6 hours. Transparent reconnect mints a fresh token and resubscribes account streams after tracked
@@ -1528,7 +1666,15 @@ Signing requires three credentials:
 - Account index: numeric Lighter account identifier.
 - API key index: numeric API key slot. Use an unreserved index in `[4, 254]`. Robinhood also reserves `157`.
   Do not use `[0, 3]` or `255`. `255` is an `apikeys` query sentinel, not a signing key.
-- API private key: 40-byte hex private key, with or without a `0x` prefix.
+- API private key: registered L2 API private key in hex, with or without a `0x` prefix. Lighter Core
+  mainnet and testnet accept secp256k1 ECDSA keys with 64 hex digits (32 bytes) and ECgFp5 Schnorr keys
+  with 80 hex digits (40 bytes). Robinhood Chain accepts only Schnorr keys.
+
+For ECDSA credentials, the execution client checks that `/apikeys` identifies the configured slot
+as ECDSA and returns the address derived from the local key. The check runs at startup, before
+authenticated reports requested while disconnected, and before standalone tools use the key.
+A missing or mismatched slot stops the operation before authentication. See the
+[Lighter ECDSA key guide](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys).
 
 Config values take precedence. Missing fields or empty or whitespace-only private keys fall back to the
 environment variable for the selected `deployment` and `environment`.
@@ -1638,7 +1784,8 @@ Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to scope reconcili
 - [Core concepts and nonces](https://apidocs.lighter.xyz/docs/core-concepts)
 - [Environments and endpoints](https://docs.lighter.xyz/developers/getting-started/environments)
 - [Lighter on Robinhood Chain](https://apidocs.lighter.xyz/docs/lighter-rh)
-- [API keys](https://apidocs.lighter.xyz/docs/api-keys)
+- [API keys](https://docs.lighter.xyz/developers/integration-guides/api-keys)
+- [ECDSA API keys](https://docs.lighter.xyz/developers/integration-guides/ecdsa-api-keys)
 - [Account types](https://apidocs.lighter.xyz/docs/account-types)
 - [Rate limits](https://apidocs.lighter.xyz/docs/rate-limits)
 - [Volume quota](https://apidocs.lighter.xyz/docs/volume-quota-program)
