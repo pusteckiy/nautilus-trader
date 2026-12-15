@@ -330,6 +330,18 @@ impl LighterExecutionClient {
             config.environment,
         )
         .context("failed to resolve Lighter credentials")?;
+        if let Some(exit) = &config.reduce_only_ioc_credential {
+            let main = credential
+                .as_ref()
+                .context("Missing primary Lighter credential")?;
+            anyhow::ensure!(
+                exit.account_index() == main.account_index()
+                    && exit.api_key_index() != main.api_key_index()
+                    && exit.ecdsa_key().is_some()
+                    && config.deployment == crate::common::enums::LighterDeployment::Lighter,
+                "Dedicated IOC signing requires a separate ECDSA slot on the same Lighter account"
+            );
+        }
 
         let registry = Arc::new(MarketRegistry::new_with_venue_and_settlement_currency(
             core.venue,
@@ -1282,6 +1294,11 @@ impl LighterExecutionClient {
             http_client: self.http_client.clone(),
             dispatch: self.dispatch.clone(),
             credential: self.credential.clone(),
+            ioc_index: self
+                .config
+                .reduce_only_ioc_credential
+                .as_ref()
+                .map(Credential::api_key_index),
             submission_gate: Arc::clone(&self.nonce_submission_gate),
             ready_connection_epoch: Arc::clone(&self.nonce_ready_connection_epoch),
             scheduled_cancel_notify: Arc::clone(&self.scheduled_cancel_notify),
@@ -1527,7 +1544,7 @@ impl LighterExecutionClient {
 
                                 if let Some(credential) = &credential_for_loop {
                                     match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
+                                        &dispatch, &http_client_for_loop, credential, nonce_refresh_retry.ioc_index, connection_epoch,
                                         clock_for_loop.get_time_ns(),
                                     ).await {
                                         Ok(next_nonce) => {
@@ -1646,7 +1663,7 @@ impl LighterExecutionClient {
                                     let _refresh_guard = nonce_submission_gate.write().await;
 
                                     match refresh_nonce_baseline(
-                                        &dispatch, &http_client_for_loop, credential, connection_epoch,
+                                        &dispatch, &http_client_for_loop, credential, nonce_refresh_retry.ioc_index, connection_epoch,
                                         clock_for_loop.get_time_ns(),
                                     ).await {
                                         Ok(next_nonce) => {
@@ -1885,6 +1902,31 @@ impl LighterExecutionClient {
             recovery.await;
             Ok(())
         });
+    }
+
+    fn submit_credential(
+        &self,
+        order: &OrderAny,
+        params: Option<&Params>,
+    ) -> anyhow::Result<&Credential> {
+        let Some(flag) = params.and_then(|p| p.get("use_reduce_only_ioc_key")) else {
+            return self
+                .credential
+                .as_ref()
+                .context("Lighter submit requires credentials");
+        };
+        anyhow::ensure!(
+            flag.as_bool() == Some(true)
+                && order.order_type() == OrderType::Limit
+                && order.time_in_force() == TimeInForce::Ioc
+                && order.is_reduce_only()
+                && !order.is_post_only(),
+            "Dedicated Lighter signing requires a reduce-only IOC limit order"
+        );
+        self.config
+            .reduce_only_ioc_credential
+            .as_ref()
+            .context("Dedicated Lighter IOC key is not configured")
     }
 
     fn dispatch_create_order_plan(
@@ -2936,6 +2978,7 @@ struct NonceRefreshRetry {
     http_client: LighterHttpClient,
     dispatch: WsDispatchState,
     credential: Option<Credential>,
+    ioc_index: Option<u8>,
     submission_gate: Arc<tokio::sync::RwLock<()>>,
     ready_connection_epoch: Arc<AtomicU64>,
     scheduled_cancel_notify: Arc<tokio::sync::Notify>,
@@ -2981,7 +3024,7 @@ impl NonceRefreshRetry {
                 let result = tokio::select! {
                     () = self.cancellation_token.cancelled() => return,
                     result = refresh_nonce_baseline(
-                        &self.dispatch, &self.http_client, &credential, connection_epoch,
+                        &self.dispatch, &self.http_client, &credential, self.ioc_index, connection_epoch,
                         get_atomic_clock_realtime().get_time_ns(),
                     ) => result,
                 };
@@ -4500,6 +4543,7 @@ async fn refresh_nonce_baseline(
     dispatch: &WsDispatchState,
     http_client: &LighterHttpClient,
     credential: &Credential,
+    ioc_index: Option<u8>,
     connection_epoch: u64,
     now: UnixNanos,
 ) -> anyhow::Result<i64> {
@@ -4512,12 +4556,27 @@ async fn refresh_nonce_baseline(
         .await?
         .nonce;
 
+    let ioc_nonce = if let Some(index) = ioc_index {
+        Some((
+            index,
+            http_client
+                .get_next_nonce(account_index, index)
+                .await?
+                .nonce,
+        ))
+    } else {
+        None
+    };
+
     // Sample time before the venue read so an expired frame cannot race the new baseline
     let mut pending = dispatch.pending_sendtx.lock();
     anyhow::ensure!(
         !pending.iter().any(|pending| {
-            pending.api_key_index == api_key_index
-                && pending.nonce >= next_nonce
+            let primary = pending.api_key_index == api_key_index && pending.nonce >= next_nonce;
+            let exit = ioc_nonce.is_some_and(|(index, nonce)| {
+                pending.api_key_index == index && pending.nonce >= nonce
+            });
+            (primary || exit)
                 && pending
                     .nonce_hold_until
                     .is_some_and(|expiry| expiry >= expiry_cutoff)
@@ -4539,6 +4598,9 @@ async fn refresh_nonce_baseline(
     dispatch
         .nonce_manager
         .refresh(account_index, api_key_index, next_nonce);
+    if let Some((index, nonce)) = ioc_nonce {
+        dispatch.nonce_manager.refresh(account_index, index, nonce);
+    }
     Ok(next_nonce)
 }
 
@@ -7334,6 +7396,22 @@ impl ExecutionClient for LighterExecutionClient {
         self.http_client
             .verify_ecdsa_api_key(self.credential.as_ref())
             .await?;
+        if let Some(exit) = &self.config.reduce_only_ioc_credential {
+            self.http_client.verify_ecdsa_api_key(Some(exit)).await?;
+            anyhow::ensure!(
+                !self.is_maker_only_api_key(exit).await?,
+                "Dedicated Lighter IOC slot is maker-only"
+            );
+            let nonce = self
+                .http_client
+                .get_next_nonce(exit.account_index(), exit.api_key_index())
+                .await?
+                .nonce;
+            self.dispatch
+                .nonce_manager
+                .refresh(exit.account_index(), exit.api_key_index(), nonce);
+            log::info!("Verified dedicated Lighter reduce-only IOC signing slot");
+        }
         self.ensure_instruments_initialized_async().await?;
         self.refresh_nonce().await?;
 
@@ -7444,10 +7522,10 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("Lighter execution client cannot submit without credentials")
-        })?;
-
+        anyhow::ensure!(
+            self.credential.is_some(),
+            "Lighter execution client cannot submit without credentials"
+        );
         let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
         if order.is_closed() {
             log::warn!("Cannot submit closed order {}", order.client_order_id());
@@ -7477,6 +7555,13 @@ impl ExecutionClient for LighterExecutionClient {
             }
         };
 
+        let credential = match self.submit_credential(&order, cmd.params.as_ref()) {
+            Ok(credential) => credential,
+            Err(error) => {
+                self.emitter.emit_order_denied(&order, &error.to_string());
+                return Ok(());
+            }
+        };
         if let Err(e) = self.dispatch_create_order_plan(&plan, credential) {
             let reason = OrderDeniedReason::SubmitFailed {
                 detail: format!("Lighter submit_order failed: {e:#}"),
@@ -7489,6 +7574,13 @@ impl ExecutionClient for LighterExecutionClient {
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.params
+                .as_ref()
+                .and_then(|p| p.get("use_reduce_only_ioc_key"))
+                .is_none(),
+            "Dedicated Lighter IOC signing is only available for individual orders"
+        );
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Lighter execution client cannot submit without credentials")
         })?;
@@ -13344,6 +13436,72 @@ mod tests {
         StrategyId::from("S-001")
     }
 
+    #[tokio::test]
+    async fn dedicated_ioc_signing_is_explicit_and_uses_a_separate_nonce() {
+        let mut config = test_config();
+        let slot = TEST_API_KEY_INDEX + 1;
+        config.reduce_only_ioc_credential = Some(
+            Credential::new(
+                slot,
+                crate::signing::fixtures::SYNTHETIC_ECDSA_SECRET,
+                TEST_ACCOUNT_INDEX,
+            )
+            .unwrap(),
+        );
+        let (client, cache, _rx) = create_execution_client_with_config(config);
+        let id = register_test_instrument(&client, &cache);
+        let mut factory = test_order_factory();
+        let params: Params = serde_json::from_value(serde_json::json!({
+            "use_reduce_only_ioc_key": true
+        }))
+        .unwrap();
+        let quote = test_limit_order(&mut factory, id, "O-MAKER");
+        let exit = test_limit_order_with(
+            &mut factory,
+            id,
+            "O-EXIT",
+            OrderSide::Sell,
+            TimeInForce::Ioc,
+            None,
+            true,
+        );
+        let opening = test_limit_order_with(
+            &mut factory,
+            id,
+            "O-OPEN",
+            OrderSide::Buy,
+            TimeInForce::Ioc,
+            None,
+            false,
+        );
+        assert!(client.submit_credential(&quote, Some(&params)).is_err());
+        assert!(client.submit_credential(&opening, Some(&params)).is_err());
+        assert_eq!(
+            client
+                .submit_credential(&exit, None)
+                .unwrap()
+                .api_key_index(),
+            TEST_API_KEY_INDEX
+        );
+        let (plain, _, _) = create_execution_client();
+        assert!(plain.submit_credential(&exit, Some(&params)).is_err());
+        client
+            .dispatch
+            .nonce_manager
+            .refresh(TEST_ACCOUNT_INDEX_I64, slot, 123);
+        for (order, request, index, nonce) in [
+            (&exit, Some(&params), slot, 123),
+            (&quote, None, TEST_API_KEY_INDEX, TEST_NEXT_NONCE),
+        ] {
+            let credential = client.submit_credential(order, request).unwrap();
+            let context = client.fanout_dispatch_context(credential).unwrap();
+            let plan = client.prepare_create_order_plan(order, request).unwrap();
+            let signed = context.sign_create_order(&plan).unwrap();
+            assert_eq!(signed.api_key_index, index);
+            assert_eq!(signed.nonce, nonce);
+        }
+    }
+
     fn test_credential() -> Credential {
         Credential::new(TEST_API_KEY_INDEX, TEST_PRIVATE_KEY, TEST_ACCOUNT_INDEX).unwrap()
     }
@@ -13372,6 +13530,7 @@ mod tests {
             transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,
+            reduce_only_ioc_credential: None,
         }
     }
 
@@ -26427,6 +26586,7 @@ mod tests {
             http_client: client.http_client.clone(),
             dispatch: client.dispatch.clone(),
             credential: Some(credential.clone()),
+            ioc_index: None,
             submission_gate: Arc::clone(&client.nonce_submission_gate),
             ready_connection_epoch: Arc::clone(&client.nonce_ready_connection_epoch),
             scheduled_cancel_notify: Arc::clone(&client.scheduled_cancel_notify),
@@ -26749,6 +26909,7 @@ mod tests {
             &client.dispatch,
             &client.http_client,
             &test_credential(),
+            None,
             0,
             UnixNanos::from(7_000_000_000),
         )
@@ -26817,6 +26978,7 @@ mod tests {
             &client.dispatch,
             &client.http_client,
             &credential,
+            None,
             epoch,
             UnixNanos::from(at_margin),
         )
@@ -26833,6 +26995,7 @@ mod tests {
             &client.dispatch,
             &client.http_client,
             &credential,
+            None,
             epoch,
             UnixNanos::from(at_margin + 1_000_000),
         )

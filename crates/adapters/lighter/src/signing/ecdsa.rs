@@ -43,6 +43,10 @@ impl EcdsaPrivateKey {
         self.0.sign_ecdsa(digest).serialize_compact()
     }
 
+    pub(crate) fn compressed_public_key(&self) -> [u8; 33] {
+        self.0.public_key().serialize()
+    }
+
     pub(crate) fn address(&self) -> [u8; ADDRESS_BYTES] {
         let public_key = self.0.public_key();
         let uncompressed = public_key.serialize_uncompressed();

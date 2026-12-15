@@ -177,6 +177,7 @@ impl LighterExecutionClientConfig {
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
             use_gtd,
             scheduled_cancel_timeout_secs,
+            reduce_only_ioc_credential: None,
         })
     }
 

@@ -1085,6 +1085,7 @@ fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
         transport_backend: TransportBackend::default(),
         use_gtd: true,
         scheduled_cancel_timeout_secs: None,
+        reduce_only_ioc_credential: None,
     }
 }
 

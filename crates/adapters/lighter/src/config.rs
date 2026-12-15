@@ -41,7 +41,7 @@ use crate::common::{
         SCHEDULED_CANCEL_CLOCK_HEADROOM_SECS, SCHEDULED_CANCEL_MAX_DELAY_SECS,
         SCHEDULED_CANCEL_MIN_DELAY_SECS, SCHEDULED_CANCEL_REQUEST_TIMEOUT,
     },
-    credential::credential_env_vars_for_deployment,
+    credential::{Credential, credential_env_vars_for_deployment},
     deployment,
     enums::{LighterDeployment, LighterEnvironment},
 };
@@ -305,6 +305,9 @@ pub struct LighterExecutionClientConfig {
     /// Shutdown stops renewal and preserves the last deadline. Scheduled cancellation does not close positions.
     #[serde(deserialize_with = "deserialize_scheduled_cancel_timeout")]
     pub scheduled_cancel_timeout_secs: Option<u64>,
+    /// Optional dedicated signing slot for explicitly routed reduce-only IOC limit orders.
+    #[serde(skip)]
+    pub reduce_only_ioc_credential: Option<Credential>,
 }
 
 #[cfg(feature = "python")]
@@ -877,6 +880,7 @@ mod tests {
             transport_backend: TransportBackend::default(),
             use_gtd: true,
             scheduled_cancel_timeout_secs: None,
+            reduce_only_ioc_credential: None,
         };
 
         let dbg_out = format!("{config:?}");

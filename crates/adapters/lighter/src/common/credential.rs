@@ -116,6 +116,21 @@ impl Debug for Credential {
 }
 
 impl Credential {
+    /// Checks the compressed secp256k1 public key without exposing the private key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the credential is not ECDSA or the public key does not match.
+    pub fn verify_ecdsa_public_key(&self, encoded: &str) -> anyhow::Result<()> {
+        let key = self.ecdsa_key().context("Expected an ECDSA API key")?;
+        let encoded = encoded.strip_prefix("0x").unwrap_or(encoded);
+        anyhow::ensure!(
+            hex::decode_array(encoded).ok() == Some(key.compressed_public_key()),
+            "Lighter ECDSA public key mismatch"
+        );
+        Ok(())
+    }
+
     /// Creates a new [`Credential`] instance from a key index, private key, and
     /// account index.
     ///
